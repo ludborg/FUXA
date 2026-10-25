@@ -1,6 +1,6 @@
 {
   "name": "fuxa-server",
-  "version": "1.3.4-2890",
+  "version": "1.3.6-2969",
   "description": "Web-based Process Visualization (SCADA/HMI/Dashboard) software",
   "main": "main.js",
   "scripts": {
@@ -33,8 +33,9 @@
     "fs-extra": "7.0.1",
     "influx": "5.9.3",
     "jsonwebtoken": "^9.0.3",
-    "morgan": "1.10.1",
+    "morgan": "1.12.1",
     "mqtt": "4.3.7",
+    "net-snmp": "3.29.2",
     "node-red": "^4.1.10",
     "node-schedule": "2.1.1",
     "nodemailer": "^8.0.8",

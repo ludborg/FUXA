@@ -15,10 +15,14 @@ var notificator = require('./notificator');
 var scripts = require('./scripts');
 var plugins = require('./plugins');
 var utils = require('./utils');
+var localization = require('./localization');
 const jwt = require('jsonwebtoken');
+const path = require('path');
 const daqstorage = require('./storage/daqstorage');
 const schedulerStorage = require('./scheduler/scheduler-storage');
 const schedulerService = require('./scheduler/scheduler-service');
+const recipeStorage = require('./recipes/recipe-storage');
+const recipeService = require('./recipes/recipe-service');
 var jobs = require('./jobs');
 
 var api;
@@ -34,7 +38,7 @@ var socketPool = new Map();
 var socketMutex = new Map();
 
 function isSocketWriteAuthorized(socket) {
-    if (!settings || !settings.secureEnabled) {
+    if (!settings || !settings.secureEnabled || settings.secureOnlyEditor) {
         return true;
     }
     return !!(socket && socket.isAuthenticated);
@@ -52,6 +56,10 @@ function init(_io, _api, _settings, _log, eventsMain) {
     settings = _settings;
     logger = _log;
     api = _api;
+    localization.init({
+        i18nPath: settings.httpStatic ? path.join(settings.httpStatic, 'assets', 'i18n') : undefined,
+        logger
+    });
     // check runtime init dependency and send to main if ready
     var checkInit = function () {
         if (!events.listenerCount('init-plugins-ok') && !events.listenerCount('init-users-ok') && !events.listenerCount('init-project-ok')) {
@@ -72,6 +80,15 @@ function init(_io, _api, _settings, _log, eventsMain) {
         logger.info('runtime init scheduler services successful!', true);
     }).catch(err => {
         logger.error('runtime.failed-to-init scheduler services: ' + err);
+    });
+
+    // Initialize recipe services
+    recipeStorage.init(settings, logger, runtime).then(() => {
+        return recipeService.init(settings, logger, runtime);
+    }).then(() => {
+        logger.info('runtime init recipes successful!', true);
+    }).catch(err => {
+        logger.error('runtime.failed-to-init recipes: ' + err);
     });
 
     plugins.init(settings, logger).then(result => {
@@ -185,7 +202,7 @@ function init(_io, _api, _settings, _log, eventsMain) {
         // client ask device values
         socket.on(Events.IoEventTypes.DEVICE_VALUES, (message) => {
             try {
-                if (message === 'get') {
+                if (message === 'get' || message?.cmd === 'get') {
                     var adevs = devices.getDevicesValues();
                     for (var id in adevs) {
                         updateDeviceValues({ id: id, values: adevs[id] || {} });
@@ -193,6 +210,7 @@ function init(_io, _api, _settings, _log, eventsMain) {
                 } else if (message.cmd === 'set' && message.var) {
                     if (!isSocketWriteAuthorized(socket)) {
                         logger.warn(`${Events.IoEventTypes.DEVICE_VALUES}: unauthorized write attempt from ${socket.userId || 'guest'}`);
+                        socket.emit(Events.IoEventTypes.DEVICE_VALUES, { cmd: 'set-unauthorized', var: message.var });
                         return;
                     }
                     devices.setDeviceValue(message.var.source, message.var.id, message.var.value, message.fnc);
@@ -225,6 +243,21 @@ function init(_io, _api, _settings, _log, eventsMain) {
             } catch (err) {
                 logger.error(`${Events.IoEventTypes.DEVICE_BROWSE}: ${err}`);
             }
+        });
+        socket.on(Events.IoEventTypes.DEVICE_BROWSE_FOR_DEVICES, (message) => {
+            if (!isSocketAdminAuthorized(socket)) {
+                logger.warn(`${Events.IoEventTypes.DEVICE_BROWSE_FOR_DEVICES}: unauthorized request from ${socket.userId || 'guest'}`);
+                return;
+            }
+            if (!message || !message.device) {
+                return;
+            }
+            devices.browseForDevices(message.device, message.node).then(result => {
+                socket.emit(Events.IoEventTypes.DEVICE_BROWSE_FOR_DEVICES, { ...message, result });
+            }).catch(error => {
+                logger.error(`${Events.IoEventTypes.DEVICE_BROWSE_FOR_DEVICES}: ${error}`);
+                socket.emit(Events.IoEventTypes.DEVICE_BROWSE_FOR_DEVICES, { ...message, error: error.message || error });
+            });
         });
         // client ask device node attribute
         socket.on(Events.IoEventTypes.DEVICE_NODE_ATTRIBUTE, (message) => {
@@ -263,7 +296,7 @@ function init(_io, _api, _settings, _log, eventsMain) {
                                     dbfncs.push(daqstorage.getNodeValues(msg.sids[i], chunk.start, chunk.end));
                                 }
                                 const values = await Promise.all(dbfncs);
-                                io.emit(Events.IoEventTypes.DAQ_RESULT, {
+                                socket.emit(Events.IoEventTypes.DAQ_RESULT, {
                                     gid: msg.gid,
                                     result: values,
                                     chunk: {
@@ -273,7 +306,7 @@ function init(_io, _api, _settings, _log, eventsMain) {
                                 });
                             } catch (error) {
                                 logger.error(`${Events.IoEventTypes.DAQ_QUERY}: ${error.stack || error}`);
-                                io.emit(Events.IoEventTypes.DAQ_ERROR, { gid, error });
+                                socket.emit(Events.IoEventTypes.DAQ_ERROR, { gid: msg.gid, error });
                                 return;
                             }
                         }
@@ -395,6 +428,20 @@ function init(_io, _api, _settings, _log, eventsMain) {
                 devices.enableDevice(message.deviceName, message.enable);
             } catch (err) {
                 logger.error(`${Events.IoEventTypes.DEVICE_ENABLE}: ${err}`);
+            }
+        });
+        // client cancel recipe execution
+        socket.on('recipe:cancel-execution', (message) => {
+            try {
+                if (!isSocketWriteAuthorized(socket)) {
+                    logger.warn('recipe:cancel-execution: unauthorized request from ' + (socket.userId || 'guest'));
+                    return;
+                }
+                if (message && message.recipeId) {
+                    runtime.recipeService.cancelRecipe(message.recipeId);
+                }
+            } catch (err) {
+                logger.error('recipe:cancel-execution: ' + err);
             }
         });
     });
@@ -766,6 +813,8 @@ var runtime = module.exports = {
     get daqStorage() { return daqstorage },
     get schedulerStorage() { return schedulerStorage },
     get schedulerService() { return schedulerService },
+    get recipeStorage() { return recipeStorage },
+    get recipeService() { return recipeService },
     get alarmsMgr() { return alarmsMgr },
     get notificatorMgr() { return notificatorMgr },
     get scriptsMgr() { return scriptsMgr },
@@ -776,5 +825,6 @@ var runtime = module.exports = {
     checkPermission: checkPermission,
     get socketPool() { return socketPool },
     get socketMutex() {return socketMutex },
-    get apiKeys() { return apiKeys }
+    get apiKeys() { return apiKeys },
+    localization: localization
 }
