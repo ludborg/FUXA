@@ -27,6 +27,11 @@ function S7client(_data, _logger, _events, _runtime) {
     var mixItemsMap = {};               // E/I/A/Q/M Mapped Signale name to find for read in polling and set value
     var overloading = 0;                // Overloading counter to mange the break connection
     var lastTimestampValue;             // Last Timestamp of asked values
+    var connectionLost = false;         // Set by a network-level read error: forces a disconnect so the device reconnects
+    // snap7 error codes: bits 0-15 = TCP error, bits 16-19 = ISO error. Client errors (e.g. missing DB) are not network errors
+    var _isNetErr = function (err) {
+        return typeof err === 'number' && (err & 0x000FFFFF) !== 0;
+    };
 
     /**
      * Connect to PLC
@@ -49,6 +54,7 @@ function S7client(_data, _logger, _events, _runtime) {
                                 reject();
                             } else {
                                 logger.info(`'${data.name}' connected!`, true);
+                                connectionLost = false;
                                 _emitStatus('connect-ok');
                                 resolve();
                             }
@@ -136,6 +142,14 @@ function S7client(_data, _logger, _events, _runtime) {
                     logger.error(`'${data.name}' _readVars error! ${reason}`);
                 }
                 _checkWorking(false);
+                if (connectionLost) {
+                    // snap7 still reports Connected() after a dead socket: disconnect, so Device.checkStatus() reconnects
+                    connectionLost = false;
+                    logger.warn(`'${data.name}' connection lost, forcing disconnect to reconnect`);
+                    try { s7client.Disconnect(); } catch (e) { }
+                    _emitStatus('connect-error');
+                    _clearVarsValue();
+                }
             };
         } else {
             _emitStatus('connect-busy');
@@ -453,6 +467,10 @@ function S7client(_data, _logger, _events, _runtime) {
             s7client.DBRead(DBNr, offset, end - offset, (err, res) => {
                 if (err) {
                     logger.error(`'${data.name}' ${err}: ${_getErr(err)}`, false);
+                    if (_isNetErr(err)) {
+                        connectionLost = true;
+                        return reject(_getErr(err));
+                    }
                 } else {
                     vars.map(v => {
                         let value = null;
@@ -479,7 +497,10 @@ function S7client(_data, _logger, _events, _runtime) {
     var _readVars = function (vars) {
         return new Promise((resolve, reject) => {
             s7client.ReadMultiVars(vars, (err, res) => {
-                if (err) return reject(_getErr(err));
+                if (err) {
+                    if (_isNetErr(err)) connectionLost = true;
+                    return reject(_getErr(err));
+                }
                 let errs = [];
                 res = vars.map((v, i) => {
                     let value = null;
