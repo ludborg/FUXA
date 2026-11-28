@@ -1918,6 +1918,7 @@
     "store.retention-days7": "7 天",
     "store.retention-days14": "14 天",
     "store.retention-days30": "30 天",
+    "store.retention-days60": "60 天",
     "store.retention-days90": "90 天",
     "store.retention-year1": "1 年",
     "store.retention-year3": "3 年",

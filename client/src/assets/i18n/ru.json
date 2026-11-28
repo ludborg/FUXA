@@ -1919,6 +1919,7 @@
     "store.retention-days7": "7 дней",
     "store.retention-days14": "14 дней",
     "store.retention-days30": "30 дней",
+    "store.retention-days60": "60 дней",
     "store.retention-days90": "90 дней",
     "store.retention-year1": "1 год",
     "store.retention-year3": "3 года",

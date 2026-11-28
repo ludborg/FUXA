@@ -362,6 +362,8 @@ var utils = module.exports = {
             dayToAdd = 14;
         } else if (retention === 'days30') {
             dayToAdd = 30;
+        } else if (retention === 'days60') {
+            dayToAdd = 60;
         } else if (retention === 'days90') {
             dayToAdd = 90;
         } else if (retention === 'year1') {
@@ -370,6 +372,10 @@ var utils = module.exports = {
             dayToAdd = 365 * 3;
         } else if (retention === 'year5') {
             dayToAdd = 365 * 5;
+        }
+        if (!dayToAdd) {
+            // Missing or unknown value: nothing is old enough to be deleted (otherwise the limit would be "now")
+            return new Date(0);
         }
         const date = new Date();
         date.setDate(date.getDate() - dayToAdd);

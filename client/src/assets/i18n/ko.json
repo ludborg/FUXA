@@ -1918,6 +1918,7 @@
     "store.retention-days7": "7일",
     "store.retention-days14": "14일",
     "store.retention-days30": "30일",
+    "store.retention-days60": "60일",
     "store.retention-days90": "90일",
     "store.retention-year1": "1년",
     "store.retention-year3": "3년",

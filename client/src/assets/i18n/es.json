@@ -1918,6 +1918,7 @@
     "store.retention-days7": "7 dias",
     "store.retention-days14": "14 dias",
     "store.retention-days30": "30 dias",
+    "store.retention-days60": "60 dias",
     "store.retention-days90": "90 dias",
     "store.retention-year1": "1 año",
     "store.retention-year3": "3 años",

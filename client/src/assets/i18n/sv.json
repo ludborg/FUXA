@@ -1918,6 +1918,7 @@
     "store.retention-days7": "7 dagar",
     "store.retention-days14": "14 dagar",
     "store.retention-days30": "30 dagar",
+    "store.retention-days60": "60 dagar",
     "store.retention-days90": "90 dagar",
     "store.retention-year1": "1 år",
     "store.retention-year3": "3 år",
