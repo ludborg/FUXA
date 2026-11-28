@@ -341,6 +341,11 @@ function Nodes7S7(data, logger, events, runtime) {
 
     // ---- write ---------------------------------------------------------------
     this.setValue = async function (sigid, value) {
+        // Same read-only switch as the snap7 driver (index.js): never write to the PLC
+        if (['1', 'true'].includes(String(process.env.FUXA_S7_READONLY).toLowerCase())) {
+            logger.warn(`'${data.name}' [nodes7] setValue(${sigid}) refused: driver is read-only (FUXA_S7_READONLY)`);
+            return false;
+        }
         const meta = self.byId[sigid];
         if (!meta) return false;
         if (self.byteExtract[sigid]) {
