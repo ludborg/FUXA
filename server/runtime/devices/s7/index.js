@@ -10,6 +10,14 @@ const deviceUtils = require('../device-utils');
 const MAX_MIX_ITEM = 20;                // snap7 ReadMultiVars limit (MaxVars)
 const MIN_PDU = 240;                    // smallest PDU negotiated by S7 CPUs (e.g. S7-300 31x)
 
+function _parseConnectionIndex(value) {
+    if (typeof value === 'string') {
+        if (!/^\d+$/.test(value.trim())) return NaN;
+        value = Number(value);
+    }
+    return Number.isSafeInteger(value) && value >= 0 ? value : NaN;
+}
+
 function S7client(_data, _logger, _events, _runtime) {
 
     var runtime = _runtime;
@@ -30,11 +38,6 @@ function S7client(_data, _logger, _events, _runtime) {
     var lastTimestampValue;             // Last Timestamp of asked values
     // Read-only switch: with FUXA_S7_READONLY=1 (or true) this driver never writes to the PLC
     var readOnly = ['1', 'true'].includes(String(process.env.FUXA_S7_READONLY).toLowerCase());
-    var connectionLost = false;         // Set by a network-level read error: forces a disconnect so the device reconnects
-    // snap7 error codes: bits 0-15 = TCP error, bits 16-19 = ISO error. Client errors (e.g. missing DB) are not network errors
-    var _isNetErr = function (err) {
-        return typeof err === 'number' && (err & 0x000FFFFF) !== 0;
-    };
 
     /**
      * Connect to PLC
@@ -43,8 +46,8 @@ function S7client(_data, _logger, _events, _runtime) {
     this.connect = function () {
         return new Promise(function (resolve, reject) {
             // rack/slot can be strings (e.g. after a CSV import), node-snap7 requires numbers
-            const rack = data.property ? parseInt(data.property.rack, 10) : NaN;
-            const slot = data.property ? parseInt(data.property.slot, 10) : NaN;
+            const rack = data.property ? _parseConnectionIndex(data.property.rack) : NaN;
+            const slot = data.property ? _parseConnectionIndex(data.property.slot) : NaN;
             if (data.property && rack >= 0 && slot >= 0) {
                 try {
                     if (!s7client.Connected() && _checkWorking(true)) {
@@ -57,7 +60,6 @@ function S7client(_data, _logger, _events, _runtime) {
                                 reject();
                             } else {
                                 logger.info(`'${data.name}' connected!`, true);
-                                connectionLost = false;
                                 _emitStatus('connect-ok');
                                 resolve();
                             }
@@ -123,7 +125,15 @@ function S7client(_data, _logger, _events, _runtime) {
                 })
             }
             try {
-                const result = await Promise.all(readVarsfnc);
+                // Native reads may still be running after another read rejects.
+                // Settle the whole batch before disconnecting or starting a new poll.
+                const settled = await Promise.allSettled(readVarsfnc);
+                const failures = settled.filter(read => read.status === 'rejected');
+                if (failures.length) {
+                    const transportFailure = failures.find(read => read.reason && read.reason.connectionLost);
+                    throw (transportFailure || failures[0]).reason;
+                }
+                const result = settled.map(read => read.value);
                 _checkWorking(false);
                 if (result.length) {
                     let varsValueChanged = await _updateVarsValue(result);
@@ -144,15 +154,16 @@ function S7client(_data, _logger, _events, _runtime) {
                 } else {
                     logger.error(`'${data.name}' _readVars error! ${reason}`);
                 }
-                _checkWorking(false);
-                if (connectionLost) {
-                    // snap7 still reports Connected() after a dead socket: disconnect, so Device.checkStatus() reconnects
-                    connectionLost = false;
-                    logger.warn(`'${data.name}' connection lost, forcing disconnect to reconnect`);
-                    try { s7client.Disconnect(); } catch (e) { }
+                if (reason && reason.connectionLost) {
+                    try {
+                        s7client.Disconnect();
+                    } catch (err) {
+                        logger.error(`'${data.name}' disconnect after read error failed! ${err}`);
+                    }
                     _emitStatus('connect-error');
                     _clearVarsValue();
                 }
+                _checkWorking(false);
             };
         } else {
             _emitStatus('connect-busy');
@@ -255,16 +266,17 @@ function S7client(_data, _logger, _events, _runtime) {
         if (item) {
             value = await deviceUtils.tagRawCalculator(value, data.tags[sigid], runtime);
             item.value = value;
-            _writeVars([item], (item instanceof DbItem)).then(result => {
+            return _writeVars([item], (item instanceof DbItem)).then(result => {
                 logger.info(`'${data.name}' setValue(${sigid}, ${value})`, true, true);
+                return true;
             }, reason => {
                 if (reason && reason.stack) {
                     logger.error(`'${data.name}' _writeVars error! ${reason.stack}`);
                 } else {
                     logger.error(`'${data.name}' _writeVars error! ${reason}`);
                 }
+                return false;
             });
-            return true;
         }
         return false;
     }
@@ -473,11 +485,9 @@ function S7client(_data, _logger, _events, _runtime) {
             });
             s7client.DBRead(DBNr, offset, end - offset, (err, res) => {
                 if (err) {
-                    logger.error(`'${data.name}' ${err}: ${_getErr(err)}`, false);
-                    if (_isNetErr(err)) {
-                        connectionLost = true;
-                        return reject(_getErr(err));
-                    }
+                    const reason = _getReadErr(err);
+                    logger.error(`'${data.name}' ${err}: ${reason}`, false);
+                    if (reason.connectionLost) return reject(reason);
                 } else {
                     vars.map(v => {
                         let value = null;
@@ -536,10 +546,7 @@ function S7client(_data, _logger, _events, _runtime) {
     var _readVars = function (vars) {
         return new Promise((resolve, reject) => {
             s7client.ReadMultiVars(vars, (err, res) => {
-                if (err) {
-                    if (_isNetErr(err)) connectionLost = true;
-                    return reject(_getErr(err));
-                }
+                if (err) return reject(_getReadErr(err));
                 let errs = [];
                 res = vars.map((v, i) => {
                     let value = null;
@@ -734,6 +741,14 @@ function S7client(_data, _logger, _events, _runtime) {
         if (Array.isArray(s7err)) return new Error('Errors: ' + s7err.join('; '));
         return new Error(s7client.ErrorText(s7err));
     }
+
+    var _getReadErr = function (s7err) {
+        const reason = _getErr(s7err);
+        // Snap7: TCP uses bits 0-15, ISO bits 16-19; client/S7 errors
+        // occupy the upper bits and do not by themselves invalidate a socket.
+        reason.connectionLost = Number.isInteger(s7err) && (s7err & 0x000FFFFF) !== 0;
+        return reason;
+    }
 }
 
 module.exports = {
@@ -741,6 +756,12 @@ module.exports = {
         // deviceCloseTimeout = settings.deviceCloseTimeout || 15000;
     },
     create: function (data, logger, events, manager, runtime) {
+        // Optional pure-JS driver, selected per device (default stays 'snap7'):
+        //   property: { ..., driver: "nodes7", tsapLocal, tsapRemote, timeout }
+        if (String((data && data.property && data.property.driver) || '').toLowerCase() === 'nodes7') {
+            const nodes7Driver = require('./nodes7');
+            return nodes7Driver.create(data, logger, events, manager, runtime);
+        }
         if (!loadSnap7Lib(manager)) return null;
         return new S7client(data, logger, events, runtime);
     }
