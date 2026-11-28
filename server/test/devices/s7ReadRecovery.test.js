@@ -143,7 +143,8 @@ describe('S7 read connection recovery', function () {
         const tags = Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`t${i}`, { id: `t${i}`, name: `Tag ${i}`, type: 'Int', address: `MW${i * 2}` }]));
         const f = fixture(tags); await f.device.connect(); await f.device.polling();
         let finish;
-        f.client.multiRead = (callback, items) => items.length === 20 ? callback(CLIENT_ITEM_ERROR) : (finish = callback);
+        // first chunk is the full one (19 items with a 240 bytes PDU), the second one carries the rest
+        f.client.multiRead = (callback, items) => items.length > 2 ? callback(CLIENT_ITEM_ERROR) : (finish = callback);
         const pending = f.device.polling(); await flush();
         finish(ISO_SEND_ERROR); await pending;
         assert.equal(f.client.disconnects, 1);
