@@ -117,10 +117,19 @@ function S7client(_data, _logger, _events, _runtime) {
         if (_checkWorking(true)) {
             try {
                 let readQueue = Promise.resolve();
+                let lostReason;
                 const enqueueRead = read => {
                     // Snap7 permits one active job per client. Continue the queue
                     // after a failed read so all scheduled results can be settled.
-                    readQueue = readQueue.then(read, read);
+                    const next = () => {
+                        // After a transport error don't wait one more timeout for each pending read
+                        if (lostReason) return Promise.reject(lostReason);
+                        return read().catch(reason => {
+                            if (reason && reason.connectionLost) lostReason = reason;
+                            throw reason;
+                        });
+                    };
+                    readQueue = readQueue.then(next, next);
                     return readQueue;
                 };
                 const readVarsfnc = [];

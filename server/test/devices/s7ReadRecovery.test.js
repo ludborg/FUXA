@@ -117,28 +117,38 @@ describe('S7 read connection recovery', function () {
         assert.equal(f.client.disconnects, 2, 'the working flag is released even if disconnect fails');
     });
 
-    for (const first of ['db', 'multi']) {
-        it(`waits for outstanding reads before clearing values after an early ${first} transport error`, async function () {
-            const f = fixture({ db: { id: 'db', name: 'DB', type: 'Int', address: 'DB1.DBW0' },
-                marker: { id: 'marker', name: 'Marker', type: 'Int', address: 'MW0' } });
-            await f.device.connect(); await f.device.polling();
-            let finish;
-            f.client[first + 'Read'] = callback => callback(ISO_SEND_ERROR);
-            f.client[(first === 'db' ? 'multi' : 'db') + 'Read'] = callback => { finish = callback; };
-            const pending = f.device.polling(); await flush();
-            assert.equal(f.client.disconnects, 0, 'native reads must settle before disconnect');
-            const reads = f.client.reads;
-            await f.device.polling();
-            assert.equal(f.client.reads, reads, 'a second poll must not overlap outstanding native reads');
-            const data = Buffer.from([0, 42]);
-            finish(0, first === 'db' ? [{ Result: 0, Data: data }] : data);
-            await pending;
-            assert.equal(f.client.disconnects, 1);
-            assert.equal(f.device.getValue('db').value, null);
-            assert.equal(f.device.getValue('marker').value, null);
-            assert.equal(f.device.getStatus(), 'connect-error');
-        });
-    }
+    it('waits for an outstanding read before clearing values and does not overlap polls', async function () {
+        const f = fixture({ db: { id: 'db', name: 'DB', type: 'Int', address: 'DB1.DBW0' },
+            marker: { id: 'marker', name: 'Marker', type: 'Int', address: 'MW0' } });
+        await f.device.connect(); await f.device.polling();
+        let finish;
+        f.client.dbRead = callback => { finish = callback; };
+        f.client.multiRead = callback => callback(ISO_SEND_ERROR);
+        const pending = f.device.polling(); await flush();
+        assert.equal(f.client.disconnects, 0, 'native reads must settle before disconnect');
+        const reads = f.client.reads;
+        await f.device.polling();
+        assert.equal(f.client.reads, reads, 'a second poll must not overlap outstanding native reads');
+        finish(0, Buffer.from([0, 42]));
+        await pending;
+        assert.equal(f.client.disconnects, 1);
+        assert.equal(f.device.getValue('db').value, null);
+        assert.equal(f.device.getValue('marker').value, null);
+        assert.equal(f.device.getStatus(), 'connect-error');
+    });
+
+    it('does not issue the remaining reads after a transport error', async function () {
+        const f = fixture({ a: { id: 'a', name: 'A', type: 'Int', address: 'DB1.DBW0' },
+            b: { id: 'b', name: 'B', type: 'Int', address: 'DB2.DBW0' },
+            marker: { id: 'marker', name: 'Marker', type: 'Int', address: 'MW0' } });
+        await f.device.connect(); await f.device.polling();
+        f.client.dbRead = callback => callback(ISO_SEND_ERROR);
+        const reads = f.client.reads;
+        await f.device.polling();
+        assert.equal(f.client.reads, reads + 1);
+        assert.equal(f.client.disconnects, 1);
+        assert.equal(f.device.getStatus(), 'connect-error');
+    });
 
     it('notices a later transport error even if another chunk failed with a client error first', async function () {
         const tags = Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`t${i}`, { id: `t${i}`, name: `Tag ${i}`, type: 'Int', address: `MW${i * 2}` }]));
