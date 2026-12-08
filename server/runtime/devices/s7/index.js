@@ -8,7 +8,6 @@ const utils = require('../../utils');
 const deviceUtils = require('../device-utils');
 
 const MAX_MIX_ITEM = 20;                // snap7 ReadMultiVars limit (MaxVars)
-const MIN_PDU = 240;                    // smallest PDU negotiated by S7 CPUs (e.g. S7-300 31x)
 
 function _parseConnectionIndex(value) {
     if (typeof value === 'string') {
@@ -38,6 +37,7 @@ function S7client(_data, _logger, _events, _runtime) {
     var lastTimestampValue;             // Last Timestamp of asked values
     // Read-only switch: with FUXA_S7_READONLY=1 (or true) this driver never writes to the PLC
     var readOnly = ['1', 'true'].includes(String(process.env.FUXA_S7_READONLY).toLowerCase());
+    var oversizedItems = new Set();     // Items skipped because they exceed the negotiated PDU (logged once)
 
     /**
      * Connect to PLC
@@ -115,25 +115,41 @@ function S7client(_data, _logger, _events, _runtime) {
      */
     this.polling = async function () {
         if (_checkWorking(true)) {
-            var readVarsfnc = [];
-            for (var dbnum in db) {
-                readVarsfnc.push(_readDB(parseInt(dbnum), Object.values(db[dbnum].Items)));
-            }
-            if (Object.keys(mixItemsMap).length) {
-                _chunkMixItems(Object.values(mixItemsMap)).forEach((chunk) => {
-                    readVarsfnc.push(_readVars(chunk));
-                })
-            }
             try {
-                // Native reads may still be running after another read rejects.
-                // Settle the whole batch before disconnecting or starting a new poll.
+                let readQueue = Promise.resolve();
+                const enqueueRead = read => {
+                    // Snap7 permits one active job per client. Continue the queue
+                    // after a failed read so all scheduled results can be settled.
+                    readQueue = readQueue.then(read, read);
+                    return readQueue;
+                };
+                const readVarsfnc = [];
+                for (const dbnum in db) {
+                    readVarsfnc.push(enqueueRead(() => _readDB(parseInt(dbnum), Object.values(db[dbnum].Items))));
+                }
+                for (const chunk of _readVarBatches(Object.values(mixItemsMap))) {
+                    readVarsfnc.push(enqueueRead(() => _readVars(chunk)));
+                }
+                // Keep polling locked until every queued read has settled.
                 const settled = await Promise.allSettled(readVarsfnc);
                 const failures = settled.filter(read => read.status === 'rejected');
-                if (failures.length) {
-                    const transportFailure = failures.find(read => read.reason && read.reason.connectionLost);
-                    throw (transportFailure || failures[0]).reason;
+                // A lost connection invalidates the whole poll and triggers reconnection.
+                const transportFailure = failures.find(read => read.reason && read.reason.connectionLost);
+                if (transportFailure) {
+                    throw transportFailure.reason;
                 }
-                const result = settled.map(read => read.value);
+                // Nothing could be read at all: report the device as failed.
+                if (failures.length && failures.length === settled.length) {
+                    throw failures[0].reason;
+                }
+                // Partial failure (e.g. a missing DB or a wrong offset): log it and
+                // keep applying the reads that succeeded.
+                failures.forEach(read => {
+                    if (!read.reason || !read.reason.logged) {
+                        logger.error(`'${data.name}' read error: ${read.reason}`);
+                    }
+                });
+                const result = settled.filter(read => read.status === 'fulfilled').map(read => read.value);
                 _checkWorking(false);
                 if (result.length) {
                     let varsValueChanged = await _updateVarsValue(result);
@@ -160,9 +176,9 @@ function S7client(_data, _logger, _events, _runtime) {
                     } catch (err) {
                         logger.error(`'${data.name}' disconnect after read error failed! ${err}`);
                     }
-                    _emitStatus('connect-error');
                     _clearVarsValue();
                 }
+                _emitStatus('connect-error');
                 _checkWorking(false);
             };
         } else {
@@ -178,6 +194,7 @@ function S7client(_data, _logger, _events, _runtime) {
         db = {};
         varsValue = [];
         dbItemsMap = {};
+        oversizedItems.clear();
         mixItemsMap = {};
         var count = 0;
         for (var id in data.tags) {
@@ -486,8 +503,9 @@ function S7client(_data, _logger, _events, _runtime) {
             s7client.DBRead(DBNr, offset, end - offset, (err, res) => {
                 if (err) {
                     const reason = _getReadErr(err);
-                    logger.error(`'${data.name}' ${err}: ${reason}`, false);
-                    if (reason.connectionLost) return reject(reason);
+                    logger.error(`'${data.name}' DB${DBNr} read error ${err}: ${reason}`, false);
+                    reason.logged = true;
+                    return reject(reason);
                 } else {
                     vars.map(v => {
                         let value = null;
@@ -508,35 +526,40 @@ function S7client(_data, _logger, _events, _runtime) {
     }
 
     /**
-     * Split the E/I/A/Q/M items in ReadMultiVars requests that fit the negotiated PDU
-     * Request: 12 bytes (header + function/count) + 12 bytes per item
-     * Response: 14 bytes (header + function/count) + 4 bytes per item + data (padded to even length)
-     * With a 240 bytes PDU (S7-300) a request can carry 19 items, not 20
-     * @param {array} items - mixItemsMap values
+     * Split multi-variable reads by negotiated PDU size and Snap7's item limit.
      */
-    var _chunkMixItems = function (items) {
-        let pdu = 0;
-        try {
-            pdu = s7client.PDULength();
-        } catch { }
-        if (!pdu || pdu < MIN_PDU) pdu = MIN_PDU;
-        const chunks = [];
-        let chunk = [], reqSize = 12, resSize = 14;
-        items.forEach(v => {
-            const bytes = (datatypes[v.type] && datatypes[v.type].bytes) || 4;
-            const itemRes = 4 + bytes + (bytes % 2);
-            if (chunk.length && (chunk.length >= MAX_MIX_ITEM || reqSize + 12 > pdu || resSize + itemRes > pdu)) {
-                chunks.push(chunk);
-                chunk = [];
-                reqSize = 12;
-                resSize = 14;
+    var _readVarBatches = function (vars) {
+        let pdu = typeof s7client.PDULength === 'function' ? s7client.PDULength() : 0;
+        if (!Number.isInteger(pdu) || pdu < 24) pdu = 240;
+        const batches = [];
+        let batch = [];
+        let requestBytes = 12;
+        let responseBytes = 14;
+        for (const item of vars) {
+            const bytes = datatypes[item.type].bytes * (item.Amount || 1);
+            const responseItemBytes = 4 + bytes + (bytes % 2);
+            if (batch.length && (batch.length >= MAX_MIX_ITEM ||
+                requestBytes + 12 > pdu || responseBytes + responseItemBytes > pdu)) {
+                batches.push(batch);
+                batch = [];
+                requestBytes = 12;
+                responseBytes = 14;
             }
-            chunk.push(v);
-            reqSize += 12;
-            resSize += itemRes;
-        });
-        if (chunk.length) chunks.push(chunk);
-        return chunks;
+            if (requestBytes + 12 > pdu || responseBytes + responseItemBytes > pdu) {
+                // Skip the item instead of failing the whole poll; log it only once.
+                const key = item.id || item.name;
+                if (!oversizedItems.has(key)) {
+                    oversizedItems.add(key);
+                    logger.error(`'${data.name}' S7 item exceeds negotiated PDU (${pdu}), skipped: ${item.name || item.id}`);
+                }
+                continue;
+            }
+            batch.push(item);
+            requestBytes += 12;
+            responseBytes += responseItemBytes;
+        }
+        if (batch.length) batches.push(batch);
+        return batches;
     }
 
     /**
@@ -548,25 +571,35 @@ function S7client(_data, _logger, _events, _runtime) {
             s7client.ReadMultiVars(vars, (err, res) => {
                 if (err) return reject(_getReadErr(err));
                 let errs = [];
-                res = vars.map((v, i) => {
-                    let value = null;
-                    if (res[i].Result !== 0) {
-                        errs.push(`${v.name} - ${s7client.ErrorText(res[i].Result)}`);
-                    } else {
-                        try {
-                            if (v.type === 'BOOL') {
-                                value = datatypes['BYTE'].parser(res[i].Data);
-                            } else {
-                                value = datatypes[v.type].parser(res[i].Data);
-                            }
-                            v.changed = value !== v.value;
-                            v.value = value;
-                            return v;
-                        } catch { }
+                const succeeded = [];
+                vars.forEach((v, i) => {
+                    const item = res && res[i];
+                    if (!item || item.Result !== 0) {
+                        errs.push(`${v.name} - ${item ? s7client.ErrorText(item.Result) : 'missing result'}`);
+                        return;
+                    }
+                    try {
+                        let value;
+                        if (v.type === 'BOOL') {
+                            value = datatypes['BYTE'].parser(item.Data);
+                        } else {
+                            value = datatypes[v.type].parser(item.Data);
+                        }
+                        v.changed = value !== v.value;
+                        v.value = value;
+                        succeeded.push(v);
+                    } catch (parseErr) {
+                        errs.push(`${v.name} - ${parseErr}`);
                     }
                 });
-                if (errs.length) return reject(_getErr(errs));
-                resolve(vars);
+                if (errs.length) {
+                    const reason = _getErr(errs);
+                    // Every item failed: let polling decide how to report it.
+                    if (!succeeded.length) return reject(reason);
+                    // Some items failed: keep the healthy ones of this chunk.
+                    logger.error(`'${data.name}' read error: ${reason}`);
+                }
+                resolve(succeeded);
             });
         });
     }
