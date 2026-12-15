@@ -312,7 +312,13 @@ function AlarmsManager(_runtime) {
                 var tag = devices.getDeviceValue(alarms[alrkey]['variableSource'], alrkey);
                 if (tag !== null) {
                     groupalarms.forEach(alr => {
-                        var value = _checkBitmask(alr, tag.value);
+                        // No value (device not connected or not read yet): the alarm state is unknown, leave it unchanged.
+                        // Number(null) and (null & bitmask) are 0: an alarm with 0 in range would be raised, the others closed.
+                        var noValue = utils.isNullOrUndefined(tag.value);
+                        if (noValue && !alr.isOffAndAcknowledged()) {
+                            return;
+                        }
+                        var value = noValue ? NaN : _checkBitmask(alr, tag.value);      // NaN is never in range
                         if (alr.check(time, tag.ts, value, tag.value)) {
                             changed.push(alr);
                         }
@@ -678,6 +684,13 @@ function Alarm(name, type, subprop, tagprop) {
             this.lastcheck = 0;
             this.userack = user;
         }
+    }
+
+    /**
+     * Already passive and acknowledged: only to be removed, the Tag value is not needed
+     */
+    this.isOffAndAcknowledged = function () {
+        return this.status === AlarmStatusEnum.OFF && !!this.acktime;
     }
 
     this.isToAck = function () {
