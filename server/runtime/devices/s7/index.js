@@ -424,6 +424,11 @@ function S7client(_data, _logger, _events, _runtime) {
             var result = {};
             for (var id in tempTags) {
                 if (!utils.isNullOrUndefined(tempTags[id].rawValue)) {
+                    if (tempTags[id].type === 'BOOL') {
+                        // The bits are read as a whole byte: look at the bit itself, the others can change (DAQ 'save if changed')
+                        const last = varsValue[id];
+                        tempTags[id].changed = !last || utils.isNullOrUndefined(last.value) || last.rawValue !== tempTags[id].rawValue;
+                    }
                     tempTags[id].value = await deviceUtils.tagValueCompose(tempTags[id].rawValue, varsValue[id] ? varsValue[id].value : null, tempTags[id].tagref, runtime);
                     tempTags[id].timestamp = timestamp;
                     if (this.addDaq && deviceUtils.tagDaqToSave(tempTags[id], timestamp)) {

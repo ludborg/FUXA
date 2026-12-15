@@ -241,4 +241,27 @@ describe('S7 read connection recovery', function () {
             assert.equal(f.device.getValue('tag').value, 31);
         } finally { await device.stop(); }
     });
+
+    for (const [kind, address] of [['multi', 'A1.'], ['db', 'DB1.DBX0.']]) {
+        it(`saves a ${kind} bit in DAQ only when that bit changes, not the others of its byte`, async function () {
+            const daq = { enabled: true, changed: true, interval: 3600 };
+            const bit = n => ({ id: `bit${n}`, name: `Bit${n}`, type: 'Bool', address: address + n, daq: { ...daq } });
+            const f = fixture({ bit0: bit(0), bit1: bit(1) });
+            const saved = [];
+            f.device.bindAddDaq(values => saved.push(Object.fromEntries(Object.values(values).map(v => [v.id, v.value]))));
+            let byte;
+            f.client.multiRead = (callback, items) => callback(0, items.map(() => ({ Result: 0, Data: Buffer.from([byte]) })));
+            f.client.dbRead = (callback, _db, length) => callback(0, Buffer.alloc(length, byte));
+            const poll = async value => { byte = value; saved.length = 0; await f.device.polling(); return Object.assign({}, ...saved); };
+            await f.device.connect();
+            assert.deepEqual(await poll(0b00), { bit0: 0, bit1: 0 }, 'first read');
+            await poll(0b00);       // the first unchanged read starts the interval (and is saved)
+            assert.deepEqual(await poll(0b10), { bit1: 1 });
+            assert.deepEqual(await poll(0b10), {}, 'nothing changed, with another bit of the byte set');
+            assert.deepEqual(await poll(0b11), { bit0: 1 });
+            assert.deepEqual(await poll(0b01), { bit1: 0 });
+            assert.deepEqual(await poll(0b01), {});
+            assert.deepEqual(await poll(0b1001), {}, 'a bit without tag');
+        });
+    }
 });
